@@ -629,14 +629,14 @@ def _do_calc_leaderboard(racecontext, **params):
         result_pilot['fastest_lap_source'] = source
         result_pilot['consecutives_source'] = source
 
-    do_gevent_sleep()
-
-    # Combine leaderboard
-    for result_pilot in leaderboard:
         if reviewed_distance and race_format.start_behavior == StartBehavior.STAGGERED:
             start_stamp = result_pilot['pilot_crossings'][0].lap_time_stamp
             result_pilot['total_time_laps'] = round(elapsed_time - start_stamp, 3)
 
+    do_gevent_sleep()
+
+    # Combine leaderboard
+    for result_pilot in leaderboard:
         # Clean up interim data
         result_pilot.pop('pilot_crossings')
         result_pilot.pop('pilot_laps')
