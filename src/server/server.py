@@ -2570,7 +2570,11 @@ def on_set_lap_annotation(data):
     if node_index in RaceContext.race.node_laps and \
        lap_index < len(RaceContext.race.node_laps[node_index]):
         setattr(RaceContext.race.node_laps[node_index][lap_index], field, value)
+        distance_edit = field == 'out_of_score' and RaceContext.race.review_distance_finish(node_index)
         RaceContext.race.clear_results()
+        if distance_edit:
+            RaceContext.race.check_win_condition(deletedLap=True)
+            RaceContext.rhui.emit_race_status()
         RaceContext.rhui.emit_current_laps()
         RaceContext.rhui.emit_current_leaderboard()
 

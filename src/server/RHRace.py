@@ -825,7 +825,8 @@ class RHRace():
                             lap_time_stamp = (lap_timestamp_absolute - self.start_time_monotonic)
                             lap_time_stamp *= 1000 # store as milliseconds
 
-                            lap_number = len(self.get_active_laps()[node.index])
+                            active_laps = self.get_active_laps()[node.index]
+                            lap_number = len(active_laps)
 
                             if lap_number: # This is a normal completed lap
                                 # Find the time stamp of the last lap completed (including "late" laps for timing)
@@ -909,12 +910,8 @@ class RHRace():
                                         if race_format.unlimited_time == 0 and lap_time_stamp > race_format.race_time_sec * 1000:
                                             pilot_done_flag = True
                                         elif self.format.win_condition == WinCondition.FIRST_TO_LAP_X:
-                                            if race_format.start_behavior != StartBehavior.FIRST_LAP:
-                                                if lap_number >= race_format.number_laps_win:
-                                                    pilot_done_flag = True
-                                            else:
-                                                if lap_number + 1 >= race_format.number_laps_win:
-                                                    pilot_done_flag = True
+                                            scoring_passes = sum(not lap.out_of_score for lap in active_laps) + 1
+                                            pilot_done_flag = self.reached_target(scoring_passes)
                                     else:
                                         lap_late_flag = True  # "late" lap pass (after grace lap)
                                         logger.info('Ignoring lap after pilot done: Node={}, lap={}, lapTime={}, sinceStart={}, source={}, pilot: {}' \
@@ -1165,25 +1162,28 @@ class RHRace():
             time = self.node_laps[node_index][lap_index].lap_time_stamp
 
             race_format = self.format
-            self.set_node_finished_flag(node_index, False)
-            lap_number = 0
-            for lap in self.node_laps[node_index]:
-                lap.deleted = False
-                if self.get_node_finished_flag(node_index):
-                    lap.late_lap = True
-                    lap.deleted = True
-                else:
-                    lap.late_lap = False
+            if self.review_distance_finish(node_index):
+                lap_number = sum(not lap.invalid for lap in self.node_laps[node_index])
+            else:
+                self.set_node_finished_flag(node_index, False)
+                lap_number = 0
+                for lap in self.node_laps[node_index]:
+                    lap.deleted = False
+                    if self.get_node_finished_flag(node_index):
+                        lap.late_lap = True
+                        lap.deleted = True
+                    else:
+                        lap.late_lap = False
 
-                if lap.invalid:
-                    lap.lap_number = None
-                    lap.deleted = True
-                else:
-                    lap.lap_number = lap_number
-                    if race_format.unlimited_time == 0 and lap.lap_time_stamp > (race_format.race_time_sec * 1000) or \
-                        (race_format.win_condition == WinCondition.FIRST_TO_LAP_X and lap_number >= race_format.number_laps_win):
-                        self.set_node_finished_flag(node_index)
-                    lap_number += 1
+                    if lap.invalid:
+                        lap.lap_number = None
+                        lap.deleted = True
+                    else:
+                        lap.lap_number = lap_number
+                        if race_format.unlimited_time == 0 and lap.lap_time_stamp > (race_format.race_time_sec * 1000) or \
+                            (race_format.win_condition == WinCondition.FIRST_TO_LAP_X and lap_number >= race_format.number_laps_win):
+                            self.set_node_finished_flag(node_index)
+                        lap_number += 1
 
             db_last = False
             db_next = False
@@ -1637,6 +1637,41 @@ class RHRace():
 
         return win_status_dict
 
+
+    def reached_target(self, scoring_passes):
+        start_pass = int(self.format.start_behavior != StartBehavior.FIRST_LAP)
+        return scoring_passes - start_pass >= self.format.number_laps_win
+
+    def review_distance_finish(self, node_index):
+        """Replay valid crossings after a scoring edit, including formerly late passes."""
+        fmt = self.format
+        if not fmt or fmt.team_racing_mode != RacingMode.INDIVIDUAL or fmt.win_condition != WinCondition.FIRST_TO_LAP_X:
+            return
+        self.pass_invoke_func_queue_obj.waitForQueueEmpty()
+        scoring_passes = 0
+        pass_number = 0
+        finished = False
+        for lap in self.node_laps[node_index]:
+            if lap.invalid:
+                lap.deleted = True
+                lap.late_lap = False
+                lap.lap_number = None
+                continue
+            if lap.deleted and not lap.late_lap:
+                continue
+            lap.deleted = lap.late_lap = finished
+            if finished:
+                continue
+            lap.lap_number = pass_number
+            pass_number += 1
+            if not lap.out_of_score:
+                scoring_passes += 1
+            finished = self.reached_target(scoring_passes) or (
+                not fmt.unlimited_time and lap.lap_time_stamp > fmt.race_time_sec * 1000)
+        self.set_node_finished_flag(node_index, finished)
+        if not finished:
+            self.set_node_finished_effect_flag(node_index, False)
+        return True
 
     def get_active_laps(self, late_lap_flag=False):
         # return active (non-deleted) laps objects

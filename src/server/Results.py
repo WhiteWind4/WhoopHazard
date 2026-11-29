@@ -517,7 +517,14 @@ def _do_calc_leaderboard(racecontext, **params):
         l_time_total = 0
         for lap in result_pilot['pilot_crossings']:
             l_time_total += lap.lap_time
-        result_pilot['total_time'] = round(l_time_total, 3)
+        # A non-scoring lap still consumes race time on the way to the target.
+        elapsed_time = l_time_total
+        reviewed_distance = (race_format and race_format.win_condition == WinCondition.FIRST_TO_LAP_X
+                             and result_pilot['pilot_crossings']
+                             and len(result_pilot['pilot_active_laps']) > len(result_pilot['pilot_crossings']))
+        if reviewed_distance:
+            elapsed_time = result_pilot['pilot_crossings'][-1].lap_time_stamp
+        result_pilot['total_time'] = round(elapsed_time, 3)
 
         if len(result_pilot['pilot_crossings']) != len(result_pilot['pilot_laps']):
             l_time_total -= result_pilot['pilot_crossings'][0].lap_time
@@ -626,6 +633,10 @@ def _do_calc_leaderboard(racecontext, **params):
 
     # Combine leaderboard
     for result_pilot in leaderboard:
+        if reviewed_distance and race_format.start_behavior == StartBehavior.STAGGERED:
+            start_stamp = result_pilot['pilot_crossings'][0].lap_time_stamp
+            result_pilot['total_time_laps'] = round(elapsed_time - start_stamp, 3)
+
         # Clean up interim data
         result_pilot.pop('pilot_crossings')
         result_pilot.pop('pilot_laps')
