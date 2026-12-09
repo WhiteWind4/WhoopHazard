@@ -62,6 +62,11 @@ import importlib
 # import copy
 import functools
 import signal
+import sqlite3
+import tempfile
+from contextlib import closing
+from pathlib import Path
+from gevent.lock import Semaphore
 import werkzeug
 import urllib3
 
@@ -1603,62 +1608,92 @@ def on_list_backups(*args):
 
     emit('backups_list', emit_payload)
 
+_database_restore_lock = Semaphore()
+
+
 def restore_database_file(db_file_name):
-    with RaceContext.rhdata.get_db_session_handle():  # make sure DB session/connection is cleaned up
+    if not _database_restore_lock.acquire(blocking=False):
+        logger.warning('A database restoration is already running')
+        return False
+
+    previous_race = RaceContext.race
+    previous_last_race = RaceContext.last_race
+    installed = False
+    try:
         stop_background_threads()
         gevent.sleep(0.1)
-        try:
-            RaceContext.rhdata.close()
-            RaceContext.race = RHRace.RHRace(RaceContext) # Reset all RACE values
-            RaceContext.race.num_nodes = len(RaceContext.interface.nodes)  # restore number of nodes
-            RaceContext.last_race = None
+        with tempfile.TemporaryDirectory(prefix='.restore-', dir=DATA_DIR) as directory:
+            staged_db = Path(directory) / 'database.db'
+            live_db = Path(DB_FILE_NAME).resolve()
             try:
-                RaceContext.rhdata.recover_database(db_file_name)
-                gevent.sleep(1)  # pause/yield to allow changes to be committed
-                RaceContext.race.reset_current_laps()
-                clean_results_cache()
-                RaceContext.race.current_heat = RaceContext.rhdata.get_optionInt('currentHeat')
-                expand_heats()
-                raceformat_id = RaceContext.rhdata.get_optionInt('currentFormat')
-                RaceContext.race.format = RaceContext.rhdata.get_raceFormat(raceformat_id)
-                RaceContext.rhui.emit_current_laps()
-                success = True
-            except Exception as ex:
-                logger.warning('Clearing all data after recovery failure:  ' + str(ex))
-                db_reset()
-                success = False
-            init_race_state()
-            init_interface_state()
-        except Exception:
-            logger.exception("Unexpected error in 'restore_database_file()'")
-            success = False
-        start_background_threads(True)
-        return success
+                # Match the live page size so SQLite can publish into a WAL database.
+                with closing(sqlite3.connect(live_db.as_uri() + '?mode=ro', uri=True)) as live:
+                    page_size = live.execute('PRAGMA page_size').fetchone()[0]
+                with closing(sqlite3.connect(staged_db)) as stage:
+                    stage.execute('PRAGMA page_size = {}'.format(page_size))
+                    stage.execute('VACUUM')
+
+                Database.initialize('sqlite:///' + str(staged_db))
+                RaceContext.race = RHRace.RHRace(RaceContext)
+                RaceContext.race.num_nodes = len(RaceContext.interface.nodes)
+                if not all(RaceContext.rhdata.recover_database(db_file_name, staged=True).values()):
+                    raise ValueError('Database recovery did not complete')
+
+                Database.close_database()
+                with closing(sqlite3.connect(staged_db.as_uri() + '?mode=ro', uri=True)) as stage:
+                    if (stage.execute('PRAGMA quick_check').fetchall() != [('ok',)]
+                            or stage.execute('PRAGMA foreign_key_check').fetchone() is not None):
+                        raise ValueError('Recovered database failed SQLite integrity checks')
+                    # SQLite publishes the copy in one transaction, including replacement
+                    # of the live WAL contents. A failed copy rolls back that transaction.
+                    with closing(sqlite3.connect(live_db.as_uri() + '?mode=rw', uri=True)) as live:
+                        stage.backup(live)
+                installed = True
+            finally:
+                Database.initialize(_DB_URI)
+                if not installed:
+                    RaceContext.race = previous_race
+                    RaceContext.last_race = previous_last_race
+                RaceContext.rhdata.primeCache()
+
+        RaceContext.last_race = None
+        RaceContext.race.reset_current_laps()
+        clean_results_cache()
+        RaceContext.race.current_heat = RaceContext.rhdata.get_optionInt('currentHeat')
+        expand_heats()
+        raceformat_id = RaceContext.rhdata.get_optionInt('currentFormat')
+        RaceContext.race.format = RaceContext.rhdata.get_raceFormat(raceformat_id)
+        RaceContext.rhui.emit_current_laps()
+        init_race_state()
+        init_interface_state()
+        Events.trigger(Evt.DATABASE_RECOVER)
+        return True
+    except Exception:
+        logger.exception('Error restoring database archive')
+        return False
+    finally:
+        try:
+            start_background_threads(True)
+        finally:
+            _database_restore_lock.release()
+
 
 @SOCKET_IO.on('restore_database')
 @catchLogExcWithDBWrapper
 def on_restore_database(data):
-    '''Restore database.'''
-    success = None
-    if 'backup_file' in data:
-        backup_file = data['backup_file']
-        backup_path = DB_BKP_DIR_NAME + '/' + backup_file
-
-        if os.path.exists(backup_path):
-            logger.info('Found {0}: starting restoration...'.format(backup_file))
-            success = restore_database_file(backup_path)
-            Events.trigger(Evt.DATABASE_RESTORE, {
-                'file_name': backup_file,
-                })
-
-            SOCKET_IO.emit('database_restore_done')
-        else:
-            logger.warning('Unable to restore {0}: File does not exist'.format(backup_file))
-            success = False
-
-    if success == False:
-        message = __('Database recovery failed for: {0}').format(backup_file)
-        RaceContext.rhui.emit_priority_message(message, False, nobroadcast=True)
+    """Restore a saved database and reload clients only after success."""
+    backup_file = data.get('backup_file')
+    if isinstance(backup_file, str) and backup_file == os.path.basename(backup_file):
+        backup_path = os.path.join(DB_BKP_DIR_NAME, backup_file)
+        if os.path.isfile(backup_path):
+            logger.info('Found %s: starting restoration...', backup_file)
+            if restore_database_file(backup_path):
+                Events.trigger(Evt.DATABASE_RESTORE, {'file_name': backup_file})
+                SOCKET_IO.emit('database_restore_done')
+                return
+    emit('database_restore_failed')
+    message = __('Database recovery failed for: {0}').format(backup_file or '?')
+    RaceContext.rhui.emit_priority_message(message, False, nobroadcast=True)
 
 @SOCKET_IO.on('delete_database')
 @catchLogExcWithDBWrapper
