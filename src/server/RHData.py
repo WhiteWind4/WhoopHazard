@@ -10,6 +10,9 @@ import sqlalchemy
 from sqlalchemy import create_engine, MetaData, Table, inspect
 from sqlalchemy.exc import NoSuchTableError
 from datetime import datetime
+from functools import partial
+from pathlib import Path
+import sqlite3
 import os
 import traceback
 import shutil
@@ -277,7 +280,7 @@ class RHData():
 
     # Migration
 
-    def get_legacy_table_data(self, engine, metadata, table_name):
+    def get_legacy_table_data(self, engine, metadata, table_name, *, strict=False):
         try:
             output = []
             with engine.begin() as conn:
@@ -296,10 +299,12 @@ class RHData():
         except NoSuchTableError:
             logger.debug('Table "{}" not found in previous database'.format(table_name))
         except Exception as ex:
+            if strict:
+                raise
             logger.warning('Unable to read "{0}" table from previous database: {1}'.format(table_name, ex))
         return None
 
-    def restore_table(self, class_type, table_query_data, **kwargs):
+    def restore_table(self, class_type, table_query_data, *, strict=False, **kwargs):
         if table_query_data:
             mapped_instance = inspect(class_type)
             table_name_str = "???"
@@ -383,6 +388,8 @@ class RHData():
                             restored_row_count += 1
 
                     except Exception as ex:
+                        if strict:
+                            raise
                         logger.warning("Error restoring row for '{}' table from previous database: {}".\
                                        format(table_name_str, getattr(type(ex), '__name__', '????')))
                         logger.debug(traceback.format_exc())
@@ -393,12 +400,16 @@ class RHData():
                     logger.info("No rows restored for database table '{}'".format(table_name_str))
 
             except Exception as ex:
+                if strict:
+                    raise
                 logger.warning('Error restoring "{}" table from previous database: {}'.format(table_name_str, getattr(type(ex), '__name__', '????')))
                 logger.debug(traceback.format_exc())
         else:
             logger.debug('Unable to restore "{}" table: no data'.format(getattr(class_type, '__name__', '???')))
 
-    def recover_database(self, dbfile, **kwargs):
+    def recover_database(self, dbfile, *, staged=False, **kwargs):
+        read_table = partial(self.get_legacy_table_data, strict=staged)
+        restore_table = partial(self.restore_table, strict=staged)
         recover_status = {
             'stage_0': False,
             'stage_1': False,
@@ -414,16 +425,26 @@ class RHData():
         profiles_query_data = None
         raceClass_query_data = None
 
+        engine = None
         # stage 0: collect data from file
         try:
             logger.info('Recovering data from previous database')
 
             # load file directly
-            engine = create_engine('sqlite:///%s' % dbfile)
+            if staged:
+                archive_uri = Path(dbfile).resolve().as_uri() + '?mode=ro'
+                engine = create_engine('sqlite://', creator=lambda: sqlite3.connect(archive_uri, uri=True))
+                with engine.connect() as conn:
+                    if conn.exec_driver_sql('PRAGMA quick_check').scalars().all() != ['ok']:
+                        raise ValueError('Database archive failed SQLite quick_check')
+            else:
+                engine = create_engine('sqlite:///%s' % dbfile)
             metadata = MetaData()
             metadata.reflect(engine)
+            if staged and not {'global_settings', 'pilot', 'heat', 'race_format'} <= set(metadata.tables):
+                raise ValueError('Database archive lacks RotorHazard tables')
 
-            options_query_data = self.get_legacy_table_data(engine, metadata, 'global_settings')
+            options_query_data = read_table(engine, metadata, 'global_settings')
 
             if options_query_data:
                 for row in options_query_data:
@@ -434,22 +455,26 @@ class RHData():
             if migrate_db_api > self._SERVER_API:
                 raise ValueError('Database version is newer than server version')
 
-            pilot_query_data = self.get_legacy_table_data(engine, metadata, 'pilot')
-            heat_query_data = self.get_legacy_table_data(engine, metadata, 'heat')
-            heatNode_query_data = self.get_legacy_table_data(engine, metadata, 'heat_node')
-            raceFormat_query_data = self.get_legacy_table_data(engine, metadata, 'race_format')
-            profiles_query_data = self.get_legacy_table_data(engine, metadata, 'profiles')
-            raceClass_query_data = self.get_legacy_table_data(engine, metadata, 'race_class')
-            raceMeta_query_data = self.get_legacy_table_data(engine, metadata, 'saved_race_meta')
-            racePilot_query_data = self.get_legacy_table_data(engine, metadata, 'saved_pilot_race')
-            raceLap_query_data = self.get_legacy_table_data(engine, metadata, 'saved_race_lap')
-            pilotAttribute_query_data = self.get_legacy_table_data(engine, metadata, 'pilot_attribute')
-            heatAttribute_query_data = self.get_legacy_table_data(engine, metadata, 'heat_attribute')
-            raceClassAttribute_query_data = self.get_legacy_table_data(engine, metadata, 'race_class_attribute')
-            savedRaceAttribute_query_data = self.get_legacy_table_data(engine, metadata, 'saved_race_meta_attribute')
-            raceFormatAttribute_query_data = self.get_legacy_table_data(engine, metadata, 'race_format_attribute')
+            if staged and migrate_db_api >= 23 and not {
+                'saved_race_meta', 'saved_pilot_race', 'saved_race_lap'
+            } <= set(metadata.tables):
+                raise ValueError('Database archive lacks RotorHazard result tables')
 
-            engine.dispose() # close connection after loading
+            pilot_query_data = read_table(engine, metadata, 'pilot')
+            heat_query_data = read_table(engine, metadata, 'heat')
+            heatNode_query_data = read_table(engine, metadata, 'heat_node')
+            raceFormat_query_data = read_table(engine, metadata, 'race_format')
+            profiles_query_data = read_table(engine, metadata, 'profiles')
+            raceClass_query_data = read_table(engine, metadata, 'race_class')
+            raceMeta_query_data = read_table(engine, metadata, 'saved_race_meta')
+            racePilot_query_data = read_table(engine, metadata, 'saved_pilot_race')
+            raceLap_query_data = read_table(engine, metadata, 'saved_race_lap')
+            pilotAttribute_query_data = read_table(engine, metadata, 'pilot_attribute')
+            heatAttribute_query_data = read_table(engine, metadata, 'heat_attribute')
+            raceClassAttribute_query_data = read_table(engine, metadata, 'race_class_attribute')
+            savedRaceAttribute_query_data = read_table(engine, metadata, 'saved_race_meta_attribute')
+            raceFormatAttribute_query_data = read_table(engine, metadata, 'race_format_attribute')
+
 
             carryoverOpts = [
                 "timerName",
@@ -538,18 +563,25 @@ class RHData():
         except Exception as ex:
             logger.warning('Error reading data from previous database (stage 0):  ' + str(ex))
             logger.debug(traceback.format_exc())
+            if staged:
+                return recover_status
+        finally:
+            if engine is not None:
+                engine.dispose()
 
         if "startup" in kwargs:
             self.backup_db_file(False)  # rename and move DB file
 
-        self.db_init(nofill=True, migrateDbApi=migrate_db_api)
+        initialized = self.db_init(nofill=True, migrateDbApi=migrate_db_api)
+        if staged and not initialized:
+            return recover_status
 
         # stage 1: recover pilots, format, class, heats + heatnodes, profile, options
         if recover_status['stage_0'] == True:
             try:
                 # restore pilots
                 if pilot_query_data:
-                    self.restore_table(Database.Pilot, pilot_query_data, defaults={
+                    restore_table(Database.Pilot, pilot_query_data, defaults={
                             'name': 'New Pilot',
                             'callsign': 'New Callsign',
                             'team': RHUtils.DEF_TEAM_NAME,
@@ -612,7 +644,7 @@ class RHData():
                                         raceFormat['start_delay_max_ms'] = 0
                                     del raceFormat['start_delay_max']
 
-                    self.restore_table(Database.RaceFormat, raceFormat_query_data, defaults={
+                    restore_table(Database.RaceFormat, raceFormat_query_data, defaults={
                         'name': self.__("Migrated Format"),
                         'unlimited_time': 0,
                         'race_time_sec': 120,
@@ -633,7 +665,7 @@ class RHData():
                     self.reset_raceFormats()
 
                 # restore classes
-                self.restore_table(Database.RaceClass, raceClass_query_data, defaults={
+                restore_table(Database.RaceClass, raceClass_query_data, defaults={
                         'name': 'New class',
                         'format_id': RHUtils.FORMAT_ID_NONE,
                         'results': None,
@@ -673,7 +705,7 @@ class RHData():
                                     if 'class_id' in row:
                                         new_row['class_id'] = row['class_id']
 
-                        self.restore_table(Database.Heat, heat_extracted_meta, defaults={
+                        restore_table(Database.Heat, heat_extracted_meta, defaults={
                                 'name': None,
                                 'class_id': RHUtils.CLASS_ID_NONE,
                                 'results': None,
@@ -701,7 +733,7 @@ class RHData():
                             heatnode_extracted_data.append(heatnode_row)
                             heatnode_dummy_id += 1
 
-                        self.restore_table(Database.HeatNode, heatnode_extracted_data, defaults={
+                        restore_table(Database.HeatNode, heatnode_extracted_data, defaults={
                                 'pilot_id': RHUtils.PILOT_ID_NONE,
                                 'color': None
                             })
@@ -711,7 +743,7 @@ class RHData():
                     # current heat structure; use basic migration
 
                     if heat_query_data:
-                        self.restore_table(Database.Heat, heat_query_data, defaults={
+                        restore_table(Database.Heat, heat_query_data, defaults={
                                 'class_id': RHUtils.CLASS_ID_NONE,
                                 'results': None,
                                 '_cache_status': json.dumps({
@@ -723,7 +755,7 @@ class RHData():
                                 'group_id': 0,
                                 'auto_frequency': False
                             })
-                        self.restore_table(Database.HeatNode, heatNode_query_data, defaults={
+                        restore_table(Database.HeatNode, heatNode_query_data, defaults={
                                 'pilot_id': RHUtils.PILOT_ID_NONE,
                                 'color': None,
                                 'method': 0,
@@ -737,7 +769,7 @@ class RHData():
 
                 # restore profiles
                 if profiles_query_data:
-                    self.restore_table(Database.Profiles, profiles_query_data, defaults={
+                    restore_table(Database.Profiles, profiles_query_data, defaults={
                             'name': self.__("Migrated Profile"),
                             'frequencies': json.dumps(self.default_frequencies()),
                             'enter_ats': json.dumps({'v': [None for _i in range(max(self._racecontext.race.num_nodes,8))]}),
@@ -761,22 +793,22 @@ class RHData():
                 logger.info('UI Options restored')
 
                 # restore attributes
-                self.restore_table(Database.PilotAttribute, pilotAttribute_query_data, defaults={
+                restore_table(Database.PilotAttribute, pilotAttribute_query_data, defaults={
                         'name': '',
                         'value': None
                     })
 
-                self.restore_table(Database.HeatAttribute, heatAttribute_query_data, defaults={
+                restore_table(Database.HeatAttribute, heatAttribute_query_data, defaults={
                         'name': '',
                         'value': None
                     })
 
-                self.restore_table(Database.RaceClassAttribute, raceClassAttribute_query_data, defaults={
+                restore_table(Database.RaceClassAttribute, raceClassAttribute_query_data, defaults={
                         'name': '',
                         'value': None
                     })
 
-                self.restore_table(Database.RaceFormatAttribute, raceFormatAttribute_query_data, defaults={
+                restore_table(Database.RaceFormatAttribute, raceFormatAttribute_query_data, defaults={
                         'name': '',
                         'value': None
                     })
@@ -789,6 +821,8 @@ class RHData():
             except Exception as ex:
                 logger.warning('Error while writing data from previous database (stage 1):  ' + str(ex))
                 logger.debug(traceback.format_exc())
+                if staged:
+                    return recover_status
                 # failed recovery, db reset
                 try:
                     self.reset_all()
@@ -806,7 +840,7 @@ class RHData():
                         # don't attempt to migrate race data older than 2.0
                         logger.warning('Race data older than v2.0; skipping results migration')
                     else:
-                        self.restore_table(Database.SavedRaceMeta, raceMeta_query_data, defaults={
+                        restore_table(Database.SavedRaceMeta, raceMeta_query_data, defaults={
                             'results': None,
                             '_cache_status': json.dumps({
                                 'data_ver': monotonic(),
@@ -814,7 +848,7 @@ class RHData():
                             }),
                             'out_of_score': False,
                         })
-                        self.restore_table(Database.SavedPilotRace, racePilot_query_data, defaults={
+                        restore_table(Database.SavedPilotRace, racePilot_query_data, defaults={
                             'history_values': None,
                             'history_times': None,
                             'penalty_time': None,
@@ -828,14 +862,14 @@ class RHData():
                             if 'lap_time' in lap and (type(lap['lap_time']) == str or lap['lap_time'] is None):
                                 lap['lap_time'] = 0
 
-                        self.restore_table(Database.SavedRaceLap, raceLap_query_data, defaults={
+                        restore_table(Database.SavedRaceLap, raceLap_query_data, defaults={
                             'source': None,
                             'deleted': False,
                             'out_of_score': False,
                             'need_review': False,
                         })
 
-                        self.restore_table(Database.SavedRaceMetaAttribute, savedRaceAttribute_query_data, defaults={
+                        restore_table(Database.SavedRaceMetaAttribute, savedRaceAttribute_query_data, defaults={
                             'name': '',
                             'value': None
                         })
@@ -845,11 +879,12 @@ class RHData():
                     logger.warning('Error while writing data from previous database (stage 2):  ' + str(ex))
                     logger.debug(traceback.format_exc())
 
-        self.commit()
-
-        self.primeCache() # refresh Options cache
-
-        self._Events.trigger(Evt.DATABASE_RECOVER)
+        committed = self.commit()
+        if staged and not committed:
+            recover_status['stage_2'] = False
+        if not staged:
+            self.primeCache() # refresh Options cache
+            self._Events.trigger(Evt.DATABASE_RECOVER)
 
         return recover_status
 

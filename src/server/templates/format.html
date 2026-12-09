@@ -3539,6 +3539,7 @@
 			}
 		});
 
+		var restoreProgressTimer;
 		$('button#restore_database').click(function (event) {
 			$.magnificPopup.close();
 			var data = {
@@ -3546,7 +3547,7 @@
 			};
 			socket.emit('restore_database', data);
 
-			setTimeout(
+			restoreProgressTimer = setTimeout(
 				function() {
 					$.magnificPopup.open({
 						items: {
@@ -3556,6 +3557,11 @@
 					});
 				}, 100
 			);
+		});
+
+		socket.on('database_restore_failed', function () {
+			clearTimeout(restoreProgressTimer);
+			$.magnificPopup.close();
 		});
 
 		$('button#delete_database').click(function (event) {
